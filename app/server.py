@@ -106,7 +106,7 @@ def make_handler(store,worker):
                 if path=='/api/n8n/connect':
                     if not connection_lock.acquire(blocking=False):return self.respond(409,{'ok':False,'error':'اتصال دیگری در حال راه‌اندازی است.'})
                     try:
-                        url='http://n8n:5678/n8n' if value.get('mode')=='bundled' else value.get('url','')
+                        url='http://n8n:5678' if value.get('mode')=='bundled' else value.get('url','')
                         connection=N8n(url,value.get('api_key','')).provision(store,value)
                         return self.respond(200,{'ok':True,'connection':connection})
                     finally:connection_lock.release()

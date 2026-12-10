@@ -36,7 +36,7 @@ class N8n:
         login={'emailOrLdapLoginId':settings.get('email',''),'password':settings.get('password','')}
         if settings.get('mfa_code'):login['mfaCode']=settings['mfa_code']
         if settings.get('initialize_owner'):
-            if self.url!='http://n8n:5678/n8n':raise ValueError('ساخت خودکار مالک فقط برای n8n همراه برنامه مجاز است.')
+            if self.url!='http://n8n:5678':raise ValueError('ساخت خودکار مالک فقط برای n8n همراه برنامه مجاز است.')
             try:
                 self.call('rest/owner/setup',{'email':login['emailOrLdapLoginId'],'password':login['password'],
                     'firstName':settings.get('first_name') or 'Bridge','lastName':settings.get('last_name') or 'Admin'})
