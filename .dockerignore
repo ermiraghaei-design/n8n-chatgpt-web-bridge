@@ -1,0 +1,8 @@
+.git
+data
+certs
+backups
+.env
+__pycache__
+*.pyc
+test-results

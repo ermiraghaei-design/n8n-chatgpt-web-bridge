@@ -1,0 +1,10 @@
+.env
+data/
+certs/
+backups/
+__pycache__/
+*.pyc
+*.db*
+*.log
+.venv/
+test-results/

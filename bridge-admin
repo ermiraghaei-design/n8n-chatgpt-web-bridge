@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+umask 077
+[[ ${EUID:-$(id -u)} == 0 ]] || { echo 'Run with sudo.' >&2; exit 1; }
+[[ -r /etc/chatgpt-web-bridge.path ]] || { echo 'Installation path not found.' >&2; exit 1; }
+INSTALL_DIR=$(cat /etc/chatgpt-web-bridge.path)
+[[ $INSTALL_DIR == /* && $INSTALL_DIR != / && -f $INSTALL_DIR/compose.yaml ]] || { echo 'Invalid installation directory.' >&2; exit 1; }
+cd "$INSTALL_DIR"
+compose(){ docker compose -p n8n-chatgpt-web-bridge "$@"; }
+backup(){
+  mkdir -p backups;chmod 700 backups
+  local archive="$INSTALL_DIR/backups/bridge-$(date -u +%Y%m%d-%H%M%S).tar.gz"
+  compose stop
+  if tar --exclude='Singleton*' --exclude='*/Cache/*' --exclude='*/Code Cache/*' --exclude='*/GPUCache/*' -czf "$archive" data certs .env; then
+    chmod 600 "$archive";compose up -d;echo "Private backup: $archive"
+  else compose up -d;return 1;fi
+}
+case ${1:-status} in
+  status) compose ps;compose logs --tail=20 app;;
+  logs) compose logs --tail=100 app gateway;;
+  setup-link) compose exec -T app python /app/admin.py setup-link;;
+  reset-password) compose exec app python /app/admin.py reset-password;;
+  backup) backup;;
+  update)
+    [[ -d .git ]] || { echo 'This source install has no Git checkout.' >&2;exit 1; }
+    [[ -z $(git status --porcelain --untracked-files=no) ]] || { echo 'Local changes found. Back them up before updating.' >&2;exit 1; }
+    backup
+    git pull --ff-only
+    compose up -d --build
+    install -m 755 bridge-admin /usr/local/bin/bridge-admin
+    ;;
+  stop) compose stop;;
+  start) compose up -d;;
+  restart) compose restart;;
+  *) echo 'Usage: bridge-admin {status|logs|setup-link|reset-password|backup|update|stop|start|restart}' >&2;exit 1;;
+esac
