@@ -6,6 +6,7 @@ import threading
 import time
 import urllib.parse
 
+COMPOSER='#prompt-textarea, main [contenteditable="true"][role="textbox"], main [contenteditable="true"].ProseMirror'
 CHAT_URL=re.compile(r'^https://chatgpt\.com/c/[A-Za-z0-9-]+$')
 
 
@@ -33,16 +34,17 @@ class BrowserWorker:
         try:
             candidates=[p for p in self.context.pages if not p.is_closed() and urllib.parse.urlsplit(p.url).hostname=='chatgpt.com']
             for page in reversed(candidates):
-                if page.locator('#prompt-textarea').is_visible():self.page=page;break
+                if page.locator(COMPOSER).first.is_visible():self.page=page;break
             title=self.page.title().lower()
             if 'just a moment' in title or self.page.locator('iframe[src*="challenges.cloudflare.com"]').first.is_visible():state='verification_required'
             elif urllib.parse.urlsplit(self.page.url).hostname!='chatgpt.com':state='login_required'
             else:
-                editor=self.page.locator('#prompt-textarea').is_visible()
+                editor=self.page.locator(COMPOSER).first.is_visible()
                 account=self.page.locator('[data-testid="accounts-profile-button"]').first.is_visible()
                 cookie=any('session-token' in c['name'] for c in self.context.cookies('https://chatgpt.com/'))
                 login=self.page.locator('[data-testid="login-button"]').first.is_visible()
-                state='ready' if editor and (account or (cookie and not login)) else 'login_required'
+                history=self.page.locator('nav a[href^="/c/"], aside a[href^="/c/"]').count()>0
+                state='ready' if editor and not login and (account or cookie or history) else 'login_required' 
             self.status={'ready':state=='ready','state':state,'conversation_url':self.store.get('conversation')}
         except Exception:self.status={'ready':False,'state':'browser_unavailable'}
         return self.snapshot()
@@ -85,12 +87,12 @@ class BrowserWorker:
             self.store.finish(key,'blocked',result);return result
         try:
             saved=self.store.get('conversation')
-            if not saved:
+            if not saved and urllib.parse.urlsplit(self.page.url).path not in ('','/'):
                 self.page.goto('https://chatgpt.com/',wait_until='domcontentloaded',timeout=45000)
-                self.page.locator('#prompt-textarea').wait_for(timeout=15000)
-            elif self.page.url.rstrip('/')!=saved:
+                self.page.locator(COMPOSER).first.wait_for(timeout=15000)
+            elif saved and self.page.url.rstrip('/')!=saved:
                 self.page.goto(saved,wait_until='domcontentloaded',timeout=45000)
-                self.page.locator('#prompt-textarea').wait_for(timeout=15000)
+                self.page.locator(COMPOSER).first.wait_for(timeout=15000)
             deadline=time.monotonic()+10
             while not self.update_status()['ready'] and time.monotonic()<deadline:self.page.wait_for_timeout(500)
             if not self.status['ready']:
@@ -98,7 +100,7 @@ class BrowserWorker:
                 self.store.finish(key,'blocked',result);return result
             self.store.finish(key,'preparing')
             replies=self.page.locator('[data-message-author-role="assistant"]');previous=replies.count()
-            self.page.locator('#prompt-textarea').fill(message)
+            self.page.locator(COMPOSER).first.fill(message)
             # Never repeat a possibly successful click, including after a timeout.
             self.store.finish(key,'submitted')
             self.page.locator('[data-testid="send-button"]').click(timeout=15000)
@@ -118,3 +120,4 @@ class BrowserWorker:
         except Exception:
             result={'ok':False,'request_id':key,'state':'needs_review','message':'نتیجه ارسال قطعی نیست؛ چت را بررسی کن. درخواست خودکار تکرار نمی‌شود.'}
             self.store.finish(key,'needs_review',result);return result
+
