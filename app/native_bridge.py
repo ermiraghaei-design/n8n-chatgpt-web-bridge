@@ -10,6 +10,24 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from browser import validate_request
 from storage import Store
 
+MODEL = 'chatgpt-desktop'
+
+
+def completion_input(value, request_id):
+    if value.get('model') != MODEL or value.get('stream') or value.get('tools') or value.get('n', 1) != 1:
+        raise ValueError('Use chatgpt-desktop with one non-streaming text response.')
+    messages = value.get('messages')
+    if not isinstance(messages, list) or not messages:
+        raise ValueError('A messages array is required.')
+    for message in messages:
+        if not isinstance(message, dict) or message.get('role') not in ('user', 'assistant', 'system', 'developer') or not isinstance(message.get('content'), str):
+            raise ValueError('Only text messages are supported.')
+    if messages[-1]['role'] != 'user':
+        raise ValueError('The last message must be from the user.')
+    instructions = [m['content'] for m in messages if m['role'] in ('system', 'developer')]
+    text = '\n\n'.join([*instructions, messages[-1]['content']])
+    return validate_request({'request_id': request_id, 'message': text})
+
 
 class Desktop:
     def __init__(self):
@@ -81,6 +99,15 @@ def main():
             pass
 
         def respond(self, code, result):
+            if self.path == '/v1/chat/completions':
+                if result.get('ok'):
+                    result = {'id': 'chatcmpl-' + result['request_id'], 'object': 'chat.completion',
+                              'created': int(time.time()), 'model': MODEL,
+                              'choices': [{'index': 0, 'message': {'role': 'assistant', 'content': result['reply']},
+                                           'finish_reason': 'stop'}]}
+                else:
+                    state = result.get('state', 'unauthorized')
+                    result = {'error': {'message': result.get('message', state), 'type': 'invalid_request_error' if code < 500 else 'server_error', 'code': state}}
             body = json.dumps(result, ensure_ascii=False).encode()
             self.send_response(code)
             self.send_header('Content-Type', 'application/json')
@@ -88,14 +115,29 @@ def main():
             self.end_headers()
             self.wfile.write(body)
 
+        def bearer(self):
+            return hmac.compare_digest(self.headers.get('Authorization', ''), 'Bearer ' + store.bridge_key)
+
+        def do_GET(self):
+            if self.path != '/v1/models' or not self.bearer():
+                return self.respond(403, {'error': {'message': 'Unauthorized'}})
+            self.respond(200, {'object': 'list', 'data': [{'id': MODEL, 'object': 'model', 'created': 0, 'owned_by': 'local'}]})
+
         def do_POST(self):
-            if self.path != '/ask' or not hmac.compare_digest(self.headers.get('X-Bridge-Key', ''), store.bridge_key):
+            import uuid
+
+            compatible = self.path == '/v1/chat/completions'
+            if not (self.bearer() if compatible else self.path == '/ask' and hmac.compare_digest(self.headers.get('X-Bridge-Key', ''), store.bridge_key)):
                 return self.respond(403, {'ok': False})
             try:
                 size = int(self.headers.get('Content-Length', 0))
                 if not 0 < size <= 65536:
                     raise ValueError()
-                key, message = validate_request(json.loads(self.rfile.read(size)))
+                payload = json.loads(self.rfile.read(size))
+                if compatible:
+                    key, message = completion_input(payload, self.headers.get('Idempotency-Key') or uuid.uuid4().hex)
+                else:
+                    key, message = validate_request(payload)
             except (ValueError, AttributeError):
                 return self.respond(400, {'ok': False, 'state': 'invalid_request'})
             if not store.claim(key, message):
