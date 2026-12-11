@@ -1,0 +1,146 @@
+"""Loopback-only adapter for an explicitly pinned ChatGPT desktop conversation."""
+import hmac
+import json
+import os
+from pathlib import Path
+import time
+import urllib.request
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+from browser import validate_request
+from storage import Store
+
+
+class Desktop:
+    def __init__(self):
+        import websocket
+
+        with urllib.request.urlopen('http://127.0.0.1:19279/json/list', timeout=5) as response:
+            pages = [p for p in json.load(response) if p['type'] == 'page' and p['url'].startswith('app://-/')]
+        if len(pages) != 1:
+            raise ValueError('Open exactly one ChatGPT desktop window.')
+        self.socket = websocket.create_connection(pages[0]['webSocketDebuggerUrl'], timeout=8, suppress_origin=True)
+        self.sequence = 0
+
+    def call(self, method, **params):
+        self.sequence += 1
+        self.socket.send(json.dumps(dict(id=self.sequence, method=method, params=params)))
+        while True:
+            result = json.loads(self.socket.recv())
+            if result.get('id') == self.sequence:
+                if 'error' in result:
+                    raise RuntimeError(method)
+                return result['result']
+
+    def evaluate(self, expression):
+        result = self.call('Runtime.evaluate', expression=expression, returnByValue=True)
+        if 'exceptionDetails' in result:
+            raise RuntimeError('Desktop interface evaluation failed.')
+        return result['result'].get('value')
+
+    def snapshot(self):
+        return self.evaluate("""(() => {
+            const replies = [...document.querySelectorAll('[class*="DilResponseRoot-"]')]
+                .filter(node => node.getClientRects().length).map(node => node.innerText.trim());
+            const editor = [...document.querySelectorAll('[contenteditable=true]')]
+                .find(node => node.getClientRects().length &&
+                    (node.getAttribute('data-placeholder') === 'Ask ChatGPT' ||
+                     node.getAttribute('aria-label') === 'Ask ChatGPT'));
+            return {replies, editor: !!editor, draft: editor?.innerText.trim() || '',
+                busy: !!document.querySelector('button[aria-label^="Stop"]')};
+        })()""")
+
+    def send(self, message):
+        if not self.evaluate("""(() => {
+            const editor = [...document.querySelectorAll('[contenteditable=true]')]
+                .find(node => node.getClientRects().length &&
+                    (node.getAttribute('data-placeholder') === 'Ask ChatGPT' ||
+                     node.getAttribute('aria-label') === 'Ask ChatGPT'));
+            if (!editor || editor.innerText.trim()) return false;
+            editor.focus(); return document.activeElement === editor;
+        })()"""):
+            raise RuntimeError('Chat composer is unavailable or has a draft.')
+        self.call('Input.insertText', text=message)
+        if not self.evaluate("""(() => {
+            const button = document.querySelector('button[aria-label="Send"]');
+            if (!button || button.disabled || !button.getClientRects().length) return false;
+            button.click(); return true;
+        })()"""):
+            raise RuntimeError('Send button unavailable.')
+
+
+def main():
+    os.umask(0o077)
+    store = Store(Path(os.environ.get('NATIVE_DATA_DIR', '/var/lib/chatgpt-native-bridge')), recover=True)
+    anchor = (store.root / 'conversation-anchor').read_text().strip()
+    if not anchor:
+        raise SystemExit('Conversation anchor required')
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *_):
+            pass
+
+        def respond(self, code, result):
+            body = json.dumps(result, ensure_ascii=False).encode()
+            self.send_response(code)
+            self.send_header('Content-Type', 'application/json')
+            self.send_header('Content-Length', str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_POST(self):
+            if self.path != '/ask' or not hmac.compare_digest(self.headers.get('X-Bridge-Key', ''), store.bridge_key):
+                return self.respond(403, {'ok': False})
+            try:
+                size = int(self.headers.get('Content-Length', 0))
+                if not 0 < size <= 65536:
+                    raise ValueError()
+                key, message = validate_request(json.loads(self.rfile.read(size)))
+            except (ValueError, AttributeError):
+                return self.respond(400, {'ok': False, 'state': 'invalid_request'})
+            if not store.claim(key, message):
+                from storage import digest
+                old = store.request(key)
+                if old['hash'] == digest(message) and old['state'] == 'done':
+                    return self.respond(200, old['result'])
+                return self.respond(409, {'ok': False, 'state': 'request_already_registered'})
+            desktop = None
+            submitted = False
+            try:
+                desktop = Desktop()
+                before = desktop.snapshot()
+                if anchor not in before['replies'] or not before['editor'] or before['draft'] or before['busy']:
+                    raise ValueError('Pinned conversation is not ready.')
+                store.finish(key, 'submitted')
+                submitted = True
+                desktop.send(message)
+                deadline = time.monotonic() + 150
+                last, unchanged_since = '', time.monotonic()
+                while time.monotonic() < deadline:
+                    time.sleep(1)
+                    state = desktop.snapshot()
+                    if anchor not in state['replies']:
+                        raise RuntimeError('Active conversation changed.')
+                    if len(state['replies']) <= len(before['replies']):
+                        continue
+                    reply = state['replies'][-1]
+                    if reply != last:
+                        last, unchanged_since = reply, time.monotonic()
+                    if reply and not state['busy'] and time.monotonic() - unchanged_since >= 4:
+                        result = {'ok': True, 'request_id': key, 'reply': reply, 'source': 'chatgpt_desktop'}
+                        store.finish(key, 'done', result)
+                        return self.respond(200, result)
+                raise TimeoutError()
+            except Exception:
+                state = 'needs_review' if submitted else 'desktop_not_ready'
+                store.finish(key, state)
+                return self.respond(409, {'ok': False, 'request_id': key, 'state': state})
+            finally:
+                if desktop:
+                    desktop.socket.close()
+
+    HTTPServer(('127.0.0.1', 5695), Handler).serve_forever()
+
+
+if __name__ == '__main__':
+    main()
