@@ -92,6 +92,8 @@ def main():
     store = Store(Path(os.environ.get('NATIVE_DATA_DIR', '/var/lib/chatgpt-native-bridge')), recover=True)
     context_file = store.root / 'context.md'
     anchor_file = store.root / 'conversation-anchor'
+    gptty_cli = os.environ.get('GPTTY_CLI')
+    gptty_dir = Path(os.environ.get('GPTTY_DATA_DIR', '/var/lib/chatgpt-native/gptty'))
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *_):
@@ -148,6 +150,18 @@ def main():
             desktop = None
             submitted = False
             try:
+                if gptty_cli:
+                    from gptty_backend import send_new
+
+                    if not (gptty_dir / 'auth_data.json').is_file():
+                        store.finish(key, 'login_required')
+                        return self.respond(409, {'ok': False, 'request_id': key, 'state': 'login_required'})
+                    store.finish(key, 'submitted')
+                    submitted = True
+                    reply = send_new(gptty_cli, gptty_dir, context_file, message)
+                    result = {'ok': True, 'request_id': key, 'reply': reply, 'source': 'chatgpt_cli'}
+                    store.finish(key, 'done', result)
+                    return self.respond(200, result)
                 desktop = Desktop()
                 before = desktop.snapshot()
                 anchor = anchor_file.read_text().strip() if anchor_file.exists() else ''
