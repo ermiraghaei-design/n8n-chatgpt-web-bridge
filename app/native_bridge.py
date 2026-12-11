@@ -90,9 +90,8 @@ class Desktop:
 def main():
     os.umask(0o077)
     store = Store(Path(os.environ.get('NATIVE_DATA_DIR', '/var/lib/chatgpt-native-bridge')), recover=True)
-    anchor = (store.root / 'conversation-anchor').read_text().strip()
-    if not anchor:
-        raise SystemExit('Conversation anchor required')
+    context_file = store.root / 'context.md'
+    anchor_file = store.root / 'conversation-anchor'
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *_):
@@ -151,8 +150,15 @@ def main():
             try:
                 desktop = Desktop()
                 before = desktop.snapshot()
-                if anchor not in before['replies'] or not before['editor'] or before['draft'] or before['busy']:
-                    raise ValueError('Pinned conversation is not ready.')
+                anchor = anchor_file.read_text().strip() if anchor_file.exists() else ''
+                fresh = not before['replies']
+                if not before['editor'] or before['draft'] or before['busy'] or (not fresh and (not anchor or anchor not in before['replies'])):
+                    raise ValueError('Open a fresh chat or the conversation already in use.')
+                if fresh:
+                    context = context_file.read_text().strip()
+                    if not context or len(context) + len(message) > 16000:
+                        raise ValueError('Context file missing, empty, or too large.')
+                    message = f'Conversation context (Markdown):\n{context}\n\nCurrent request:\n{message}'
                 store.finish(key, 'submitted')
                 submitted = True
                 desktop.send(message)
@@ -161,7 +167,7 @@ def main():
                 while time.monotonic() < deadline:
                     time.sleep(1)
                     state = desktop.snapshot()
-                    if anchor not in state['replies']:
+                    if not fresh and anchor not in state['replies']:
                         raise RuntimeError('Active conversation changed.')
                     if len(state['replies']) <= len(before['replies']):
                         continue
@@ -169,6 +175,8 @@ def main():
                     if reply != last:
                         last, unchanged_since = reply, time.monotonic()
                     if reply and not state['busy'] and time.monotonic() - unchanged_since >= 4:
+                        if fresh:
+                            store.private_write(anchor_file, reply)
                         result = {'ok': True, 'request_id': key, 'reply': reply, 'source': 'chatgpt_desktop'}
                         store.finish(key, 'done', result)
                         return self.respond(200, result)
